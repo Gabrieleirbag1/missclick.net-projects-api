@@ -5,6 +5,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const app = express();
 const port = 3100;
@@ -412,6 +413,140 @@ app.get('/api/projects', async (req, res) => {
     res.json(await Project.find());
   } catch (error) {
     console.error('Error listing projects:', error.message);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Export: zip archive with projects.json + images/ (import with insert.py)
+// ---------------------------------------------------------------------------
+
+const crc32 = zlib.crc32 || (() => {
+  const table = new Uint32Array(256).map((_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  return (buf) => {
+    let c = 0xffffffff;
+    for (const b of buf) c = table[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+})();
+
+/** Build a zip archive in memory. entries: [{ name, data: Buffer }] */
+const buildZip = (entries) => {
+  const now = new Date();
+  const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const crc = crc32(data);
+    // Images are already compressed: store them; deflate everything else.
+    const deflated = /\.(png|jpe?g|webp|gif)$/i.test(name) ? null : zlib.deflateRawSync(data);
+    const useDeflate = deflated && deflated.length < data.length;
+    const body = useDeflate ? deflated : data;
+    const method = useDeflate ? 8 : 0;
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4); // version needed
+    local.writeUInt16LE(0x0800, 6); // UTF-8 names
+    local.writeUInt16LE(method, 8);
+    local.writeUInt16LE(dosTime, 10);
+    local.writeUInt16LE(dosDate, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(body.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    locals.push(local, nameBuf, body);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4); // version made by
+    central.writeUInt16LE(20, 6); // version needed
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt16LE(dosTime, 12);
+    central.writeUInt16LE(dosDate, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(body.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, nameBuf);
+
+    offset += local.length + nameBuf.length + body.length;
+  }
+
+  const centralSize = centrals.reduce((n, b) => n + b.length, 0);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralSize, 12);
+  end.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...locals, ...centrals, end]);
+};
+
+app.get('/api/projects/export', requireAuth, async (req, res) => {
+  try {
+    const projects = await Project.find().lean();
+    const entries = [];
+    const added = new Set();
+
+    const addImage = async (filename) => {
+      if (!filename) return '';
+      const safeName = path.basename(filename);
+      const zipPath = `images/${safeName}`;
+      if (added.has(zipPath)) return zipPath;
+      try {
+        const data = await fs.promises.readFile(path.join(uploadsDir, safeName));
+        entries.push({ name: zipPath, data });
+        added.add(zipPath);
+        return zipPath;
+      } catch {
+        console.warn(`Export: image missing on disk: ${safeName}`);
+        return '';
+      }
+    };
+
+    const exported = [];
+    for (const p of projects) {
+      exported.push({
+        title: p.title,
+        description: p.description,
+        link: p.link,
+        date: p.date,
+        tags: p.tags,
+        technologies: p.technologies,
+        imageUrl: {
+          grid: await addImage(p.imageUrl && p.imageUrl.grid),
+          list: await addImage(p.imageUrl && p.imageUrl.list),
+        },
+      });
+    }
+
+    entries.unshift({
+      name: 'projects.json',
+      data: Buffer.from(JSON.stringify(exported, null, 2), 'utf8'),
+    });
+
+    const zip = buildZip(entries);
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="projects-${stamp}.zip"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(zip);
+  } catch (error) {
+    console.error('Error exporting projects:', error.message);
     res.status(500).json({ error: 'Internal server error' });
   }
 });

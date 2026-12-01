@@ -1,50 +1,137 @@
 #!/usr/bin/env python3
-# filepath: insert_projects.py
+"""
+Import projects into the API from an export archive.
+
+The archive is the zip produced by the "download" button on /projects
+(GET /api/projects/export):
+
+    projects.json          list of projects, imageUrl.grid/list -> "images/<file>"
+    images/<file>          the project images
+
+A plain projects.json (no images) is also accepted.
+
+Usage:
+    python3 insert.py projects-2026-12-01.zip
+    python3 insert.py projects.zip --api http://localhost:3100/api -u admin
+
+Credentials: --username/--password, or ADMIN_USERNAME / ADMIN_PASSWORD env
+vars, otherwise prompted.
+"""
+import argparse
+import getpass
 import json
+import mimetypes
+import os
+import sys
+import zipfile
+
 import requests
-import datetime
 
-# API endpoint
-API_URL = "http://localhost:3100/api/projects"
+DEFAULT_API = os.environ.get("API_URL", "http://localhost:3100/api")
 
-# Sample projects data
-projects_data = [{"imageUrl":{"grid":"http://localhost:3100/api/projects/image/gridImage-1746541651780-673580230.png","list":"http://localhost:3100/api/projects/image/listImage-1746541651787-878484443.png"},"_id":"681a07f2a25e89c24bb568e8","title":"Ultimate Converter","description":["Description of project 1.","Another line of description for project 1."],"link":"https://ultimate-converter.missclick.net","date":"2025-01","tags":["Website","Software"],"technologies":["Flask","FFmpeg","Python","HTML","CSS","Docker","JavaScript","SpotDL","Youtube-dl","Inkscape"],"__v":0},{"imageUrl":{"grid":"http://localhost:3100/api/projects/image/gridImage-1746598609127-902367703.png","list":"http://localhost:3100/api/projects/image/listImage-1746598609128-624117183.png"},"_id":"681a07f2a25e89c24bb568ea","title":"Square Game","description":["Description of project 4.","Another line of description for project 4."],"link":"https://github.com/Gabrieleirbag1/Square-Game/releases","date":"2024-09","tags":["Website","Software"],"technologies":["HTML","CSS","JavaScript"],"__v":0},{"imageUrl":{"grid":"http://localhost:3100/api/projects/image/gridImage-1746625766872-302337423.png","list":"http://localhost:3100/api/projects/image/listImage-1746625766883-872551325.png"},"_id":"681a07f2a25e89c24bb568ec","title":"FindWord","description":["Description of project 2.","Another line of description for project 2."],"link":"https://findword.missclick.net","date":"2024-08","tags":["Website","Game"],"technologies":["Django","WebSocket","Python","HTML","CSS","JavaScript"],"__v":0},{"imageUrl":{"grid":"http://localhost:3100/api/projects/image/gridImage-1747039079842-351571183.png","list":"http://localhost:3100/api/projects/image/listImage-1747039079863-153797956.png"},"_id":"681a07f2a25e89c24bb568ee","title":"Kaboom","description":["Description of project 3.","Another line of description for project 3."],"link":"https://github.com/Gabrieleirbag1/Kaboom/releases","date":"2024-10","tags":["Game","Software"],"technologies":["Python","PyQt5"],"__v":0},{"imageUrl":{"grid":"http://localhost:3100/api/projects/image/gridImage-1747039090730-90270807.png","list":"http://localhost:3100/api/projects/image/listImage-1747039090744-88270682.png"},"_id":"681a07f2a25e89c24bb568f0","title":"Streaming Power","description":["Description of project 4.","Another line of description for project 4."],"link":"https://missclick.net/streamingpower/","date":"2023-10","tags":["Website"],"technologies":["Django","Python","HTML","CSS","JavaScript"],"__v":0}]
+PROJECT_FIELDS = ("title", "description", "link", "date", "tags", "technologies")
 
-def process_date(date_str):
-    """Convert string year to a proper date format"""
-    # For simplicity, we'll use January 1st of the given year
-    year = int(date_str)
-    date_obj = datetime.date(year, 1, 1)
-    # Format as ISO string (YYYY-MM-DD)
-    return date_obj.isoformat()
 
-def insert_projects():
-    """Insert projects into the database via API"""
-    success_count = 0
-    failure_count = 0
-    
-    for project in projects_data:
-        # Convert the year string to a proper date
-        # Send POST request to API
+def login(api, username, password):
+    """Log in and return the session cookie value."""
+    resp = requests.post(
+        f"{api}/auth/login",
+        json={"username": username, "password": password},
+        timeout=15,
+    )
+    if resp.status_code != 200:
+        sys.exit(f"Login failed ({resp.status_code}): {resp.text}")
+    # The cookie is flagged Secure, so requests' cookie jar would not resend it
+    # over plain http://localhost: pass it explicitly instead.
+    token = resp.cookies.get("session")
+    if not token:
+        sys.exit("Login succeeded but no session cookie was returned")
+    return token
+
+
+def load_archive(path):
+    """Return (projects, read_image) where read_image(name) -> bytes | None."""
+    if zipfile.is_zipfile(path):
+        zf = zipfile.ZipFile(path)
+        names = set(zf.namelist())
+        if "projects.json" not in names:
+            sys.exit("Archive does not contain projects.json")
+        projects = json.loads(zf.read("projects.json").decode("utf-8"))
+
+        def read_image(name):
+            return zf.read(name) if name and name in names else None
+
+        return projects, read_image
+
+    with open(path, encoding="utf-8") as f:
+        projects = json.load(f)
+    return projects, lambda name: None
+
+
+def image_part(field, name, read_image):
+    data = read_image(name)
+    if data is None:
+        if name:
+            print(f"   ⚠️  {field}: '{name}' not found in archive, skipped")
+        return None
+    filename = os.path.basename(name)
+    mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    return (field, (filename, data, mime))
+
+
+def insert_projects(api, token, projects, read_image):
+    headers = {"Cookie": f"session={token}"}
+    ok = failed = 0
+
+    for project in projects:
+        title = project.get("title", "<untitled>")
+        data = {k: project[k] for k in PROJECT_FIELDS if k in project}
+        image_url = project.get("imageUrl") or {}
+
+        files = [("projectData", (None, json.dumps(data), "application/json"))]
+        for field, key in (("gridImage", "grid"), ("listImage", "list")):
+            part = image_part(field, image_url.get(key), read_image)
+            if part:
+                files.append(part)
+
         try:
-            response = requests.post(API_URL, json=project)
-            
-            if response.status_code in (200, 201):
-                print(f"✅ Successfully added project: {project['title']}")
-                success_count += 1
-            else:
-                print(f"❌ Failed to add project: {project['title']}")
-                print(f"   Status code: {response.status_code}")
-                print(f"   Response: {response.text}")
-                failure_count += 1
-                
-        except Exception as e:
-            print(f"❌ Error adding project {project['title']}: {str(e)}")
-            failure_count += 1
-    
-    print(f"\nSummary: {success_count} projects added successfully, {failure_count} failed")
+            resp = requests.post(f"{api}/projects", headers=headers, files=files, timeout=60)
+        except requests.RequestException as e:
+            print(f"❌ Error adding project {title}: {e}")
+            failed += 1
+            continue
+
+        if resp.status_code in (200, 201):
+            print(f"✅ Added project: {title}")
+            ok += 1
+        else:
+            print(f"❌ Failed to add project: {title} ({resp.status_code}) {resp.text}")
+            failed += 1
+            if resp.status_code == 401:
+                sys.exit("Session rejected, aborting")
+
+    print(f"\nSummary: {ok} projects added successfully, {failed} failed")
+    return failed == 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Import projects from an export zip")
+    parser.add_argument("archive", help="projects-*.zip exported from the site (or a projects.json)")
+    parser.add_argument("--api", default=DEFAULT_API, help=f"API base URL (default: {DEFAULT_API})")
+    parser.add_argument("-u", "--username", default=os.environ.get("ADMIN_USERNAME"))
+    parser.add_argument("-p", "--password", default=os.environ.get("ADMIN_PASSWORD"))
+    args = parser.parse_args()
+
+    api = args.api.rstrip("/")
+    username = args.username or input("Username: ")
+    password = args.password or getpass.getpass("Password: ")
+
+    projects, read_image = load_archive(args.archive)
+    print(f"Importing {len(projects)} projects into {api}...\n")
+
+    token = login(api, username, password)
+    sys.exit(0 if insert_projects(api, token, projects, read_image) else 1)
+
 
 if __name__ == "__main__":
-    print("Starting to insert projects into the database...\n")
-    insert_projects()
-    print("\nProcess completed.")
+    main()
