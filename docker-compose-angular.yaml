@@ -3,7 +3,7 @@ services:
     image: mongo:4.4
     container_name: mongodb
     ports:
-      - "27018:27017"
+      - "127.0.0.1:27018:27017"
     volumes:
       - mongodb_data:/data/db
     restart: unless-stopped
@@ -12,7 +12,7 @@ services:
     image: missclicknet-angular:latest
     container_name: angular
     ports:
-      - "4200:4200"
+      - "127.0.0.1:4200:4200"
     depends_on:
       - api
     restart: unless-stopped
@@ -21,11 +21,12 @@ services:
     build: .
     container_name: projects-api
     ports:
-      - "3100:3100"
+      - "127.0.0.1:3100:3100"
     depends_on:
       - mongodb
     environment:
       - MONGO_URI=mongodb://mongodb:27017/projectsDB
+      - SESSION_SECRET=${SESSION_SECRET}
     volumes:
       - ./src/public/uploads:/app/src/public/uploads
       - ./src/private/secrets:/app/src/private/secrets
