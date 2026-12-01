@@ -1,56 +1,362 @@
 const express = require('express');
 const mongoose = require('mongoose');
-const bodyParser = require('body-parser');
 const cors = require('cors');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 
 const app = express();
 const port = 3100;
 
-app.use(cors());
-app.use(bodyParser.json());
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
 
-const uploadsDir = path.join(__dirname, 'public/uploads');
-if (!fs.existsSync(path.join(__dirname, 'public'))) {
-  fs.mkdirSync(path.join(__dirname, 'public'));
+const SESSION_SECRET = process.env.SESSION_SECRET;
+if (!SESSION_SECRET || SESSION_SECRET.length < 32) {
+  console.error('SESSION_SECRET env var is missing or too short (min 32 chars). Refusing to start.');
+  process.exit(1);
 }
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir);
-}
 
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    cb(null, 'public/uploads/');
-  },
-  filename: function (req, file, cb) {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    const ext = path.extname(file.originalname);
-    cb(null, file.fieldname + '-' + uniqueSuffix + ext);
-  }
-});
+const SESSION_TTL_SECONDS = 12 * 60 * 60;
+const SECRETS_PATH = path.join(__dirname, 'private', 'secrets', '.secrets.json');
+const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || 'https://missclick.net';
+const GITHUB_USERNAME = 'Gabrieleirbag1';
 
-const upload = multer({ storage: storage });
-
-const deleteFile = async (filename) => {
-  if (!filename) return;
-
-  const filePath = path.join(__dirname, 'public/uploads', filename);
+const readSecrets = () => {
   try {
-    if (fs.existsSync(filePath)) {
-      await fs.promises.unlink(filePath);
-      console.log(`Deleted file: ${filename}`);
-    }
+    return JSON.parse(fs.readFileSync(SECRETS_PATH, 'utf8'));
   } catch (error) {
-    console.error(`Error deleting file ${filename}:`, error);
+    console.error('Could not read secrets file');
+    return null;
   }
 };
 
-app.use('/api/projects/image', express.static(path.join(__dirname, 'public/uploads')));
+// Behind Apache on the same host: trust X-Forwarded-For only from loopback / docker bridge.
+app.set('trust proxy', ['loopback', 'uniquelocal']);
+app.disable('x-powered-by');
+
+app.use(cors({ origin: ALLOWED_ORIGIN, credentials: true }));
+app.use(express.json({ limit: '100kb' }));
+
+// ---------------------------------------------------------------------------
+// Sessions (HMAC-signed token in an HttpOnly cookie)
+// ---------------------------------------------------------------------------
+
+const b64url = (buf) => Buffer.from(buf).toString('base64url');
+
+const hmac = (data) => crypto.createHmac('sha256', SESSION_SECRET).update(data).digest();
+
+const signToken = (payload) => {
+  const body = b64url(JSON.stringify(payload));
+  return `${body}.${b64url(hmac(body))}`;
+};
+
+const verifyToken = (token) => {
+  if (typeof token !== 'string') return null;
+  const [body, sig] = token.split('.');
+  if (!body || !sig) return null;
+
+  const expected = hmac(body);
+  const given = Buffer.from(sig, 'base64url');
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+    return null;
+  }
+
+  try {
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    if (!payload.exp || payload.exp < Math.floor(Date.now() / 1000)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+};
+
+const parseCookies = (header) => {
+  const out = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const value = part.slice(idx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(value);
+    } catch {
+      out[key] = value;
+    }
+  }
+  return out;
+};
+
+const sessionCookie = (value, maxAge) =>
+  `session=${value}; HttpOnly; Secure; SameSite=Strict; Path=/api; Max-Age=${maxAge}`;
+
+const getSession = (req) => verifyToken(parseCookies(req.headers.cookie).session);
+
+const requireAuth = (req, res, next) => {
+  const session = getSession(req);
+  if (!session) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  req.session = session;
+  next();
+};
+
+// Constant-time string compare (hash first so lengths always match)
+const safeEqual = (a, b) => {
+  const ha = crypto.createHash('sha256').update(String(a ?? '')).digest();
+  const hb = crypto.createHash('sha256').update(String(b ?? '')).digest();
+  return crypto.timingSafeEqual(ha, hb);
+};
+
+// Simple in-memory login rate limit: 5 failures / 15 min per IP
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 5;
+const loginFailures = new Map();
+
+const isRateLimited = (ip) => {
+  const entry = loginFailures.get(ip);
+  if (!entry) return false;
+  if (Date.now() - entry.first > LOGIN_WINDOW_MS) {
+    loginFailures.delete(ip);
+    return false;
+  }
+  return entry.count >= LOGIN_MAX_FAILURES;
+};
+
+const recordFailure = (ip) => {
+  const entry = loginFailures.get(ip);
+  if (!entry || Date.now() - entry.first > LOGIN_WINDOW_MS) {
+    loginFailures.set(ip, { count: 1, first: Date.now() });
+  } else {
+    entry.count += 1;
+  }
+};
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, entry] of loginFailures) {
+    if (now - entry.first > LOGIN_WINDOW_MS) loginFailures.delete(ip);
+  }
+}, LOGIN_WINDOW_MS).unref();
+
+// ---------------------------------------------------------------------------
+// Auth routes
+// ---------------------------------------------------------------------------
+
+app.post('/api/auth/login', (req, res) => {
+  const ip = req.ip;
+  if (isRateLimited(ip)) {
+    return res.status(429).json({ success: false, message: 'Too many attempts, try again later' });
+  }
+
+  const secrets = readSecrets();
+  if (!secrets || !secrets.username || !secrets.password) {
+    return res.status(500).json({ success: false, message: 'Server error' });
+  }
+
+  const { username, password } = req.body || {};
+  // Evaluate both to avoid short-circuit timing differences
+  const userOk = safeEqual(username, secrets.username);
+  const passOk = safeEqual(password, secrets.password);
+
+  if (!(userOk && passOk)) {
+    recordFailure(ip);
+    console.warn(`Failed login attempt from ${ip}`);
+    return res.status(401).json({ success: false, message: 'Invalid credentials' });
+  }
+
+  loginFailures.delete(ip);
+  const token = signToken({
+    sub: 'admin',
+    exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
+  });
+  res.setHeader('Set-Cookie', sessionCookie(token, SESSION_TTL_SECONDS));
+  res.json({ success: true });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  res.setHeader('Set-Cookie', sessionCookie('', 0));
+  res.json({ success: true });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ authenticated: !!getSession(req) });
+});
+
+// ---------------------------------------------------------------------------
+// GitHub stats (token never leaves the server)
+// ---------------------------------------------------------------------------
+
+const GITHUB_CACHE_MS = 60 * 60 * 1000;
+const githubCache = { data: null, at: 0, pending: null };
+
+const githubFetch = async (url) => {
+  const secrets = readSecrets();
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'missclick-projects-api',
+  };
+  if (secrets && secrets.githubToken) {
+    headers.Authorization = `token ${secrets.githubToken}`;
+  }
+  const response = await fetch(url, { headers });
+  if (!response.ok) {
+    throw new Error(`GitHub API ${response.status} for ${url}`);
+  }
+  return response;
+};
+
+const githubJson = async (url) => (await githubFetch(url)).json();
+
+const fetchGithubStats = async () => {
+  const base = 'https://api.github.com';
+  const user = GITHUB_USERNAME;
+
+  const [profile, repos, followers, prs, issues] = await Promise.all([
+    githubJson(`${base}/users/${user}`),
+    githubJson(`${base}/users/${user}/repos?per_page=100`),
+    githubJson(`${base}/users/${user}/followers?per_page=100`),
+    githubJson(`${base}/search/issues?q=author:${user}+type:pr`),
+    githubJson(`${base}/search/issues?q=author:${user}+type:issue`),
+  ]);
+
+  const stars = repos.reduce((total, repo) => total + (repo.stargazers_count || 0), 0);
+
+  const commitCounts = await Promise.all(
+    repos.map(async (repo) => {
+      try {
+        const response = await githubFetch(`${base}/repos/${user}/${repo.name}/commits?per_page=1`);
+        const link = response.headers.get('link');
+        if (link && link.includes('rel="last"')) {
+          const match = link.match(/page=(\d+)>; rel="last"/);
+          return match ? parseInt(match[1], 10) : 0;
+        }
+        const body = await response.json();
+        return Array.isArray(body) ? body.length : 0;
+      } catch {
+        return 0; // e.g. empty repository (409)
+      }
+    })
+  );
+
+  return {
+    profile: {
+      public_repos: profile.public_repos,
+      total_private_repos: profile.total_private_repos || 0,
+    },
+    stars,
+    commits: commitCounts.reduce((a, b) => a + b, 0),
+    pullRequests: prs.total_count,
+    issues: issues.total_count,
+    followers: followers.length,
+  };
+};
+
+app.get('/api/github/stats', async (req, res) => {
+  try {
+    if (!githubCache.data || Date.now() - githubCache.at > GITHUB_CACHE_MS) {
+      if (!githubCache.pending) {
+        githubCache.pending = fetchGithubStats()
+          .then((data) => {
+            githubCache.data = data;
+            githubCache.at = Date.now();
+          })
+          .finally(() => {
+            githubCache.pending = null;
+          });
+      }
+      await githubCache.pending;
+    }
+    res.json(githubCache.data);
+  } catch (error) {
+    console.error('Error fetching GitHub stats:', error.message);
+    if (githubCache.data) return res.json(githubCache.data); // serve stale
+    res.status(502).json({ error: 'Could not fetch GitHub stats' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Uploads
+// ---------------------------------------------------------------------------
+
+const uploadsDir = path.join(__dirname, 'public/uploads');
+fs.mkdirSync(uploadsDir, { recursive: true });
+
+const ALLOWED_IMAGE_TYPES = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+};
+
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, uploadsDir),
+  filename: (req, file, cb) => {
+    const uniqueSuffix = Date.now() + '-' + crypto.randomInt(1e9);
+    cb(null, `${file.fieldname}-${uniqueSuffix}${ALLOWED_IMAGE_TYPES[file.mimetype]}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 5 * 1024 * 1024, files: 2 },
+  fileFilter: (req, file, cb) => {
+    if (ALLOWED_IMAGE_TYPES[file.mimetype]) return cb(null, true);
+    cb(new multer.MulterError('LIMIT_UNEXPECTED_FILE', file.fieldname));
+  },
+});
+
+const projectUpload = (req, res, next) => {
+  upload.fields([
+    { name: 'gridImage', maxCount: 1 },
+    { name: 'listImage', maxCount: 1 },
+  ])(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({ error: 'Invalid upload (images only: png, jpeg, webp, gif; max 5MB)' });
+    }
+    next();
+  });
+};
+
+const deleteFile = async (filename) => {
+  if (!filename) return;
+  const safeName = path.basename(filename);
+  const filePath = path.join(uploadsDir, safeName);
+  try {
+    await fs.promises.unlink(filePath);
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.error(`Error deleting file ${safeName}:`, error.message);
+  }
+};
+
+const cleanupUploaded = async (req) => {
+  if (!req.files) return;
+  for (const files of Object.values(req.files)) {
+    for (const f of files) await deleteFile(f.filename);
+  }
+};
+
+app.use(
+  '/api/projects/image',
+  express.static(uploadsDir, {
+    index: false,
+    dotfiles: 'deny',
+    setHeaders: (res) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; sandbox");
+    },
+  })
+);
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
 
 const mongoUri = process.env.MONGO_URI || 'mongodb://localhost:27017/projectsDB';
-console.log('Connecting to MongoDB at:', mongoUri);
 mongoose.connect(mongoUri);
 
 const projectSchema = new mongoose.Schema({
@@ -65,208 +371,122 @@ const projectSchema = new mongoose.Schema({
 
 const Project = mongoose.model('Project', projectSchema);
 
-app.get('/api/projects', async (req, res) => {
-  console.log('Received GET request for /api/projects');
-  const projects = await Project.find();
-  console.log('Sending response:', projects);
-  res.json(projects);
-});
+const asString = (v) => (typeof v === 'string' ? v : undefined);
+const asStringArray = (v) =>
+  Array.isArray(v) ? v.filter((x) => typeof x === 'string') : undefined;
 
-app.post('/api/secrets/login', (req, res) => {
-  console.log('Received POST request for /secrets/login');
-  const configPath = path.join(__dirname, 'private', 'secrets', '.secrets.json');
-  
-  console.log('Login attempt with:', req.body);
-  
-  try {
-    if (fs.existsSync(configPath)) {
-      const secretsData = fs.readFileSync(configPath, 'utf8');
-      const secrets = JSON.parse(secretsData);
-      
-      if (secrets.username === req.body.username && secrets.password === req.body.password) {
-        res.json({ success: true });
-      } else {
-        res.status(401).json({ success: false, message: 'Invalid credentials' });
-      }
-    } else {
-      res.status(404).json({ success: false, message: 'Configuration not found' });
+// Only accept known fields from the client
+const pickProjectFields = (body) => {
+  let data = body || {};
+  if (typeof data.projectData === 'string') {
+    try {
+      data = JSON.parse(data.projectData);
+    } catch {
+      data = {};
     }
-  } catch (error) {
-    res.status(500).json({ success: false, message: 'Server error' });
   }
-});
+  const out = {
+    title: asString(data.title),
+    description: asStringArray(data.description),
+    link: asString(data.link),
+    date: asString(data.date),
+    tags: asStringArray(data.tags),
+    technologies: asStringArray(data.technologies),
+  };
+  Object.keys(out).forEach((k) => out[k] === undefined && delete out[k]);
+  return out;
+};
 
-app.get('/api/secrets/githubToken', async (req, res) => {
+const validId = (req, res, next) => {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid project ID format' });
+  }
+  next();
+};
+
+const uploadedName = (req, field) =>
+  req.files && req.files[field] ? req.files[field][0].filename : null;
+
+app.get('/api/projects', async (req, res) => {
   try {
-    const configPath = path.join(__dirname, 'private', 'secrets', '.secrets.json');
-
-    if (fs.existsSync(configPath)) {
-      const secretsData = fs.readFileSync(configPath, 'utf8');
-      const secrets = JSON.parse(secretsData);
-
-      if (secrets.githubToken) {
-        console.log('GitHub token found');
-        res.json({ githubToken: secrets.githubToken });
-      } else {
-        console.log('GitHub token not found');
-        res.status(404).json({ error: 'GitHub token not found' });
-      }
-    }
+    res.json(await Project.find());
   } catch (error) {
-    console.error('Error reading secrets file:', error);
+    console.error('Error listing projects:', error.message);
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-app.get('/api/projects/image/:filename', (req, res) => {
-  console.log('Received GET request for /api/projects/image/:filename');
-  const filename = req.params.filename;
-  const filePath = path.join(__dirname, 'public/uploads', filename);
-  console.log('File path:', filePath);
-  res.sendFile(filePath, (err) => {
-    if (err) {
-      console.error('Error sending file:', err);
-      res.status(404).send('File not found');
-    } else {
-      console.log('File sent successfully');
-    }
-  });
-});
-
-app.get('/api/projects/:id', async (req, res) => {
+app.get('/api/projects/:id', validId, async (req, res) => {
   try {
-    console.log('Received GET request for project ID:', req.params.id);
-
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({ error: 'Invalid project ID format' });
-    }
-
     const project = await Project.findById(req.params.id);
-
-    if (!project) {
-      return res.status(404).json({ error: 'Project not found' });
-    }
-
-    console.log('Sending response:', project);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
     res.json(project);
   } catch (error) {
-    console.error('Error getting project:', error);
-    res.status(500).json({ error: error.message });
+    console.error('Error getting project:', error.message);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-// Handle file uploads (modified endpoint)
-app.post('/api/projects', upload.fields([
-  { name: 'gridImage', maxCount: 1 },
-  { name: 'listImage', maxCount: 1 }
-]), async (req, res) => {
+app.post('/api/projects', requireAuth, projectUpload, async (req, res) => {
   try {
-    console.log('Received POST request for /api/projects');
-    console.log('Files:', req.files);
-    console.log('Body:', req.body);
-
-    // Handle both JSON string and direct object
-    let projectData;
-    try {
-      // Try to parse as JSON string first
-      projectData = JSON.parse(req.body.projectData);
-    } catch (e) {
-      // If parsing fails, use the data directly (it might already be an object)
-      projectData = req.body;
-    }
-
-    // Add image URLs, checking if req.files and the specific fields exist
+    const projectData = pickProjectFields(req.body);
     projectData.imageUrl = {
-      grid: req.files && req.files['gridImage'] ? req.files['gridImage'][0].filename : '',
-      list: req.files && req.files['listImage'] ? req.files['listImage'][0].filename : ''
+      grid: uploadedName(req, 'gridImage') || '',
+      list: uploadedName(req, 'listImage') || '',
     };
 
-    const newProject = new Project(projectData);
-    await newProject.save();
-    console.log('Saved new project:', newProject);
+    const newProject = await new Project(projectData).save();
     res.json(newProject);
   } catch (error) {
-    console.error('Error saving project:', error);
-    res.status(500).json({ error: error.message });
+    console.error('Error saving project:', error.message);
+    await cleanupUploaded(req);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-app.put('/api/projects/:id', upload.fields([
-  { name: 'gridImage', maxCount: 1 },
-  { name: 'listImage', maxCount: 1 }
-]), async (req, res) => {
+app.put('/api/projects/:id', requireAuth, validId, projectUpload, async (req, res) => {
   try {
-    console.log('Received PUT request for /api/projects/:id');
-
-    let projectData;
-    try {
-      // Try to parse as JSON string first
-      projectData = JSON.parse(req.body.projectData);
-    } catch (e) {
-      // If parsing fails, use the data directly
-      projectData = req.body;
-    }
-
     const existingProject = await Project.findById(req.params.id);
     if (!existingProject) {
+      await cleanupUploaded(req);
       return res.status(404).json({ error: 'Project not found' });
     }
 
-    // Delete old images if new ones are uploaded
-    if (req.files && req.files['gridImage'] && existingProject.imageUrl.grid) {
-      await deleteFile(existingProject.imageUrl.grid);
-    }
+    const newGrid = uploadedName(req, 'gridImage');
+    const newList = uploadedName(req, 'listImage');
 
-    if (req.files && req.files['listImage'] && existingProject.imageUrl.list) {
-      await deleteFile(existingProject.imageUrl.list);
-    }
+    if (newGrid && existingProject.imageUrl.grid) await deleteFile(existingProject.imageUrl.grid);
+    if (newList && existingProject.imageUrl.list) await deleteFile(existingProject.imageUrl.list);
 
-    // Update image URLs only if new files were uploaded
+    const projectData = pickProjectFields(req.body);
     projectData.imageUrl = {
-      grid: req.files && req.files['gridImage'] ? req.files['gridImage'][0].filename : existingProject.imageUrl.grid,
-      list: req.files && req.files['listImage'] ? req.files['listImage'][0].filename : existingProject.imageUrl.list
+      grid: newGrid || existingProject.imageUrl.grid,
+      list: newList || existingProject.imageUrl.list,
     };
 
-    const updatedProject = await Project.findByIdAndUpdate(
-      req.params.id,
-      projectData,
-      { new: true }
-    );
-
-    console.log('Updated project:', updatedProject);
+    const updatedProject = await Project.findByIdAndUpdate(req.params.id, projectData, { new: true });
     res.json(updatedProject);
   } catch (error) {
-    console.error('Error updating project:', error);
-    res.status(500).json({ error: error.message });
+    console.error('Error updating project:', error.message);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-app.delete('/api/projects/:id', async (req, res) => {
+app.delete('/api/projects/:id', requireAuth, validId, async (req, res) => {
   try {
-    console.log('Received DELETE request for /api/projects/:id');
     const deletedProject = await Project.findByIdAndDelete(req.params.id);
+    if (!deletedProject) return res.status(404).json({ error: 'Project not found' });
 
-    if (!deletedProject) {
-      return res.status(404).json({ error: 'Project not found' });
-    }
+    await deleteFile(deletedProject.imageUrl.grid);
+    await deleteFile(deletedProject.imageUrl.list);
 
-    if (deletedProject.imageUrl.grid) {
-      console.log('Deleting grid image:', deletedProject.imageUrl.grid);
-      await deleteFile(deletedProject.imageUrl.grid);
-    }
-    if (deletedProject.imageUrl.list) {
-      console.log('Deleting list image:', deletedProject.imageUrl.list);
-      await deleteFile(deletedProject.imageUrl.list);
-    }
-
-    console.log('Deleted project:', deletedProject);
     res.json(deletedProject);
   } catch (error) {
-    console.error('Error deleting project:', error);
-    res.status(500).json({ error: error.message });
+    console.error('Error deleting project:', error.message);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 app.listen(port, () => {
-  console.log(`Server is running on http://localhost:${port}`);
+  console.log(`Server is running on port ${port}`);
 });
